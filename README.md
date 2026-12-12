@@ -18,3 +18,13 @@ Some e-commerce sites raise prices a few days before a sale and then advertise a
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for components, data flow and key design decisions.
 
 ## Status
+
+## Disclaimer
+
+This is a personal, non-commercial project built for educational purposes.
+
+- It is not affiliated with, endorsed by, or connected to DeFacto or any other retailer. All trademarks belong to their respective owners.
+- It collects only publicly visible price, stock and campaign information. Product images, descriptions and other content are not stored or redistributed.
+- It follows each site's robots.txt rules, sends at most one request per product per day, and identifies itself with an honest User-Agent.
+- Collected data is kept locally and is not published.
+- If a site owner asks for collection to stop, it will be stopped and the collected data will be deleted.
