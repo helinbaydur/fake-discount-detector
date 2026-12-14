@@ -53,6 +53,12 @@ Data observed in the page source (to be verified on more products):
 - Product level: `Price`, `DiscountedPrice`
 - Campaign level: `DiscountPrice`, `DiscountAmount`, `StartDate`, `EndDate`
 
+Color variants: each color has its own ID (`ProductVariantIndex`), and
+the number at the end of the product URL is that ID. Opening the URL with
+another color's ID shows that color. So each color is tracked as a
+separate product. The adapter reads only the data whose
+`ProductVariantIndex` matches the number in the URL.
+
 Planned adapter logic:
 - Active campaign → `price` = campaign `DiscountPrice`,
   `displayed_original_price` = `Price`
@@ -104,7 +110,8 @@ The current user is identified from the JWT token, never from the URL.
 ![Data model diagram](data-model.drawio.png)
 
 - `users`: id (PK), email (UNIQUE), password_hash, name, created_at
-- `products`: id (PK), name, url (UNIQUE), site, created_at
+- `products`: id (PK), site, external_id, name, url, created_at
+  - UNIQUE (`site`, `external_id`)
 - `favorites`: user_id + product_id (composite PK), notify (default true),
   created_at
 - `price_records`: id (PK), product_id (FK), price (NUMERIC), 
@@ -214,6 +221,14 @@ Secret settings (`.env`, never committed):
   out of scope.
 - **Why:** Those prices differ per user and are not visible on the page.
 
+### 11. Products identified by site ID, not URL
+- **Decision:** Each product has an `external_id` (the product's number on
+  the site, for example the number at the end of a DeFacto URL).
+  Uniqueness is (`site`, `external_id`), not `url`.
+- **Why:** DeFacto finds a product only by the number at the end of the
+  URL, so the same product can be opened with different URLs. Using the
+  number prevents duplicate products and duplicate requests.
+
 ## Planned Folder Structure
 
 ```
@@ -254,10 +269,6 @@ fake-discount-detector/
 
 ## Open Questions
 
-- **Color variants:** On DeFacto, the URL does not change when a different
-  color is selected, and some colors have different prices. Need to check
-  whether each color has its own URL elsewhere on the site or whether the
-  adapter must select a color from the page data.
 - **Field meanings:** The DeFacto field interpretations above must be
   verified on several products (discounted, campaign, no discount).
 - **Stock rule:** Initial assumption: `in_stock` is true if at least one
