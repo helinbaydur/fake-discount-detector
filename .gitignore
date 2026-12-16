@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Scraped data and DeFacto page copies - must not be pushed to GitHub
+data/
+tests/fixtures/
+*.db
+*.sql
