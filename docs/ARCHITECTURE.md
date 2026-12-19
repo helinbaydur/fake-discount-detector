@@ -28,7 +28,7 @@ All flows access the database only through the **Repository**.
 | Component | Responsibility | Does NOT know about |
 |---|---|---|
 | **Scheduler** | Triggers the write flow once a day, then the notification flow | Which sites or products exist |
-| **Collector** | Downloads product pages; checks robots.txt, applies delays, timeouts and retries; isolates failures per product | Where the price is on the page |
+| **Collector** | Downloads product pages (`fetcher.py`) after checking robots.txt (`robots.py`); applies delays, timeouts and retries; adds `recorded_at`; isolates failures per product | Where the price is on the page |
 | **Site Adapters (Parser)** | Extract price, displayed original price, stock and campaign info; one adapter per site, all with the same output format | How data is stored |
 | **Repository** | The only module that talks to the database | Business rules or scoring |
 | **Analysis Engine** | Takes a price history, applies rules, returns a score, category and reasons | HTTP, scraping or SQL |
@@ -49,9 +49,26 @@ Why DeFacto:
 - Single seller (no marketplace), and no member-only product prices.
 - robots.txt allows product pages.
 
-Data observed in the page source (to be verified on more products):
-- Product level: `Price`, `DiscountedPrice`
-- Campaign level: `DiscountPrice`, `DiscountAmount`, `StartDate`, `EndDate`
+Where the data is: the page source contains a script that sets
+`window.VIEWED_PRODUCT = {...}`. This value is valid JSON. Other scripts on
+the page hold similar data as JavaScript objects (not valid JSON), so they
+are not used.
+
+Fields used from `VIEWED_PRODUCT` (verified on saved pages):
+
+| Field | Meaning |
+|---|---|
+| `ProductVariantIndex` | Product (color variant) ID, same as the number at the end of the URL |
+| `ProductPriceInclTax` | Regular price, tax included |
+| `ProductVariantDiscountedPriceInclTax` | Product-level discounted price |
+| `CampaignBadge` | Campaign data, or `null` when there is no campaign |
+| `CampaignBadge.DiscountPrice` | Campaign price shown on the page |
+| `CampaignBadge.StartDate` / `EndDate` | Campaign start and end (no time zone; assumed Turkey time) |
+| `TotalProductStock` | Total stock across all sizes |
+
+Fields deliberately not used: `DiscountSalePrice` (a display text such as
+`"3149,99"`, empty when there is no discount; the numeric
+`CampaignBadge.DiscountPrice` is used instead) and installment prices.
 
 Color variants: each color has its own ID (`ProductVariantIndex`), and
 the number at the end of the product URL is that ID. Opening the URL with
@@ -59,22 +76,33 @@ another color's ID shows that color. So each color is tracked as a
 separate product. The adapter reads only the data whose
 `ProductVariantIndex` matches the number in the URL.
 
-Planned adapter logic:
-- Active campaign → `price` = campaign `DiscountPrice`,
-  `displayed_original_price` = `Price`
-- No campaign but `DiscountedPrice` < `Price` → `price` = `DiscountedPrice`,
-  `displayed_original_price` = `Price`
-- Otherwise → `price` = `Price`, `displayed_original_price` = NULL
+Adapter logic (`src/parsers/defacto.py`):
+- `CampaignBadge` is not null → `price` = `CampaignBadge.DiscountPrice`,
+  `displayed_original_price` = `ProductPriceInclTax`
+- No campaign but `ProductVariantDiscountedPriceInclTax` <
+  `ProductPriceInclTax` → that discounted price, with the regular price as
+  the original. This case has not been seen yet, so the adapter also logs a
+  warning asking for the page to be saved as a new fixture.
+- Otherwise → `price` = `ProductPriceInclTax`, `displayed_original_price` = NULL
+- `in_stock` = `TotalProductStock` > 0
+- Prices are read as `Decimal` (exact decimal numbers), never as `float`.
 
 ## Module Contracts
 
 ### Site Adapter → Repository
-The adapter returns only what it can read from the page:
-- `price`, `displayed_original_price` (NULL if no strikethrough price),
-  `in_stock`, `recorded_at`, campaign start date (if any)
+The adapter receives the page HTML and the expected product ID, and
+returns only what it can read from the page:
+- `variant_id`, `price`, `displayed_original_price` (NULL if no
+  strikethrough price), `in_stock`, campaign start date (if any)
 
-The Repository adds `product_id` and `recorded_date` (calculated in
-Europe/Istanbul time). The database generates `id`.
+If the product ID on the page does not match the expected ID, the adapter
+raises an error instead of returning data.
+
+The Collector adds `recorded_at` (the moment it downloaded the page),
+because the adapter only sees HTML and does not know when it was
+downloaded. This keeps the adapter predictable: the same HTML always gives
+the same result. The Repository adds `product_id` and `recorded_date`
+(calculated in Europe/Istanbul time). The database generates `id`.
 
 If the current price cannot be found, the adapter sends **no record** and
 raises an error. The Collector logs the error with its reason and continues
@@ -157,7 +185,8 @@ Non-secret settings (config file):
 - Delay between requests (7 seconds), request timeout (15 seconds),
   retry count (3)
 - Maximum tracked products (50)
-- User-Agent string with project link and contact email
+- User-Agent string with the project link (the repository page explains
+  the project and how to reach the owner)
 - Minimum history for analysis (14 days)
 - Score thresholds (70 / 40)
 - Sender email address
@@ -229,7 +258,25 @@ Secret settings (`.env`, never committed):
   URL, so the same product can be opened with different URLs. Using the
   number prevents duplicate products and duplicate requests.
 
-## Planned Folder Structure
+### 12. robots.txt checked in code with Protego
+- **Decision:** Before downloading a page, the Collector checks the site's
+  robots.txt with the `protego` library. Each site's robots.txt is
+  downloaded once per run. If robots.txt is missing (4xx), everything is
+  allowed; if it cannot be read (5xx or network error), nothing is allowed.
+- **Why:** Python's built-in robots.txt parser does not support wildcard
+  rules such as `*--*`, which DeFacto uses. When the rules are unknown,
+  not downloading is the safe choice.
+
+### 13. Polite fetching
+- **Decision:** Every request sends an honest User-Agent with the project
+  link and has a timeout. Timeouts, connection errors and 5xx errors are
+  retried with growing waits (5, 10, 20 seconds). 403 and 429 stop
+  requests to that site immediately, without retrying. 404 means the
+  product may have been removed.
+- **Why:** Retrying temporary problems makes collection reliable, while
+  never retrying a refusal respects the site's decision.
+
+## Folder Structure
 
 ```
 fake-discount-detector/
@@ -237,21 +284,35 @@ fake-discount-detector/
 │   ├── ARCHITECTURE.md
 │   ├── architecture.drawio.png
 │   └── data-model.drawio.png
+├── scripts/
+│   └── explore_defacto.py   # one-off script used to find the page data
 ├── src/
-│   ├── scheduler/
+│   ├── config.py            # non-secret settings
 │   ├── collector/
-│   ├── parsers/        # one adapter per site
-│   ├── repository/
-│   ├── analysis/
-│   ├── notifier/
-│   ├── auth/
-│   └── api/
+│   │   ├── fetcher.py       # polite page downloads
+│   │   └── robots.py        # robots.txt checks
+│   ├── parsers/
+│   │   └── defacto.py       # DeFacto adapter
+│   ├── scheduler/           # planned
+│   ├── repository/          # planned
+│   ├── analysis/            # planned
+│   ├── notifier/            # planned
+│   ├── auth/                # planned
+│   └── api/                 # planned
 ├── tests/
-│   └── fixtures/       # saved pages, not committed
-├── config/
+│   ├── fixtures/            # saved pages, not committed
+│   ├── helpers.py           # fake responses and sessions for tests
+│   ├── test_defacto_parser.py
+│   ├── test_fetcher.py
+│   └── test_robots.py
+├── pyproject.toml           # pytest settings
+├── requirements.txt
 ├── .env.example
 └── README.md
 ```
+
+Tests run with `pytest` and never send real requests. Tests that need the
+saved DeFacto pages are skipped when those pages are not present.
 
 ## Scraping Policy
 
@@ -259,7 +320,7 @@ fake-discount-detector/
   product name and URL. No images, descriptions or reviews.
 - Check robots.txt before adding a product.
 - At most one request per product per day, with delays between requests.
-- Identify the bot with an honest User-Agent including a contact email.
+- Identify the bot with an honest User-Agent that links to this repository.
 - On 403, 429 or a CAPTCHA, stop requests to that site for the day.
   Never try to bypass blocking.
 - Do not publish collected data or saved pages.
@@ -269,7 +330,8 @@ fake-discount-detector/
 
 ## Open Questions
 
-- **Field meanings:** The DeFacto field interpretations above must be
-  verified on several products (discounted, campaign, no discount).
-- **Stock rule:** Initial assumption: `in_stock` is true if at least one
-  size is in stock.
+- **Product-level discount:** No DeFacto product with a discount but no
+  campaign has been found yet. The adapter handles this case and logs a
+  warning if it appears.
+- **Campaign time zone:** Campaign dates have no time zone. They are
+  assumed to be Turkey time.
